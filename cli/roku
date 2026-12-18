@@ -10,7 +10,7 @@
 #   roku youtube <videoId|url>  play a YouTube video
 #   roku pause | play           pause or resume only if needed (YouTube: via Lounge, no control-bar popup)
 #   roku yt speed <x> | seek <s> | seek-rel <±s> | volume <0-100> | now | play-video <id> [s] | add-video <id> | watch
-#                               inside the YouTube app (Lounge API; YouTube must have been opened once)
+#                               | next | prev (YouTube's own next / previous video) — inside the YouTube app (Lounge API)
 set -e
 DIR="${ROKU_REMOTE_CACHE:-$HOME/Library/Caches/roku-remote}"
 mkdir -p "$DIR"

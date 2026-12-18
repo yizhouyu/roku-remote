@@ -19,6 +19,7 @@ $R yt seek-rel -10         # back/forward from the real current time; yt seek <s
 $R yt now                  # video id, state, position, duration
 $R yt cc off | cc on [lang]  # YouTube captions
 $R yt play-video <id> [s]  # switch video without relaunching YouTube (optionally at a time)
+$R yt next | yt prev       # YouTube's own next / previous video (interrupts what is playing: only when asked)
 $R launch <appId>          # $R apps lists ids; YouTube is 837
 ```
 

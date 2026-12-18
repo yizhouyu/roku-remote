@@ -26,6 +26,9 @@ h3 { font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: v
 .mini img { width: 56px; height: 32px; border-radius: 5px; object-fit: cover; flex: none; background: #e8e8ec; }
 .mini .t { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .mini .s { color: var(--muted); font-size: 11px; }
+.tvrow { display: flex; align-items: center; gap: 6px; }
+.tvrow #tv { flex: 1; min-width: 0; }
+button.icon { flex: none; width: 32px; height: 32px; padding: 0; display: grid; place-items: center; color: var(--accent); }
 #queue .mini + .mini { margin-top: 2px; }
 .empty { color: var(--muted); padding: 4px 6px; font-size: 12px; }
 a { color: var(--accent); text-decoration: none; }

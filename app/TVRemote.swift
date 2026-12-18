@@ -183,6 +183,7 @@ func runProcess(_ exe: String, _ args: [String], timeout: Double) async -> (ok: 
 ///   POST /queue  {"url": "...", "where": "now" | "next" | "end", "t": seconds}   GET /ping
 final class LocalServer {
     static let port: UInt16 = 47615
+    static let demoPort: UInt16 = 47616     // demo mode answers here, so it can run next to the real app
     static var token: String {
         if let t = UserDefaults.standard.string(forKey: "BrowserToken") { return t }
         let t = (0..<16).map { _ in String(format: "%02x", UInt8.random(in: 0...255)) }.joined()
@@ -193,14 +194,23 @@ final class LocalServer {
     /// (url, where: "now" | "next" | "end", start time in seconds) -> (HTTP status, message)
     private let onQueue: @MainActor (String, String, Double) -> (Int, String)
     private let onState: @MainActor () -> [String: Any]
+    /// (forward, via) -> (HTTP status, message, extra fields)
+    private let onSkip: @MainActor (Bool, Trigger) -> (Int, String, [String: Any])
+    /// The Chrome extension's side of a Watch later job: "task" → the pending job; "result" (body) → its outcome
+    private let onExt: @MainActor (String, [String: Any]) -> [String: Any]
     init(onQueue: @escaping @MainActor (String, String, Double) -> (Int, String),
-         onState: @escaping @MainActor () -> [String: Any]) { self.onQueue = onQueue; self.onState = onState }
+         onState: @escaping @MainActor () -> [String: Any],
+         onSkip: @escaping @MainActor (Bool, Trigger) -> (Int, String, [String: Any]),
+         onExt: @escaping @MainActor (String, [String: Any]) -> [String: Any]) {
+        self.onQueue = onQueue; self.onState = onState; self.onSkip = onSkip; self.onExt = onExt
+    }
 
     func start() {
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
         // Bind to 127.0.0.1 only: other machines on the LAN cannot connect
-        params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: LocalServer.port)!)
+        let port = UserDefaults.standard.bool(forKey: "DemoMode") ? LocalServer.demoPort : LocalServer.port
+        params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!)
         guard let l = try? NWListener(using: params) else { return }
         l.newConnectionHandler = { [weak self] c in
             c.start(queue: .main)
@@ -264,6 +274,16 @@ final class LocalServer {
             let whereTo = j["where"] as? String ?? "end"
             let t = (j["t"] as? Double) ?? 0
             Task { @MainActor in let (code, msg) = self.onQueue(url, whereTo, t); send(code, msg) }
+        case ("GET", "/ext-task"): Task { @MainActor in send(200, "", self.onExt("task", [:])) }
+        case ("POST", "/ext-task-result"):
+            let j = (try? JSONSerialization.jsonObject(with: r.body) as? [String: Any]) ?? [:]
+            Task { @MainActor in send(200, "", self.onExt("result", j)) }
+        case ("POST", "/next"), ("POST", "/prev"):
+            // {via: "browser" | "cli"}: next = the queue's first video if any, else YouTube's own next; prev = YouTube's previous
+            let j = (try? JSONSerialization.jsonObject(with: r.body) as? [String: Any]) ?? [:]
+            let via = (j["via"] as? String).flatMap(Trigger.init(rawValue:)) ?? .browser
+            let forward = r.path == "/next"
+            Task { @MainActor in let (code, msg, extra) = self.onSkip(forward, via); send(code, msg, extra) }
         default: send(404, "not found")
         }
     }
@@ -271,7 +291,7 @@ final class LocalServer {
 
 // MARK: - Local usage log (a file on this Mac; nothing is uploaded)
 
-enum Trigger: String { case click, keyboard, menu, auto, browser }   // auto = the app itself (queue advance); browser = Chrome extension
+enum Trigger: String { case click, keyboard, menu, auto, browser, cli }   // auto = the app itself (queue advance); browser = Chrome extension; cli = command line
 
 enum Usage {
     static let file = usageDir.appendingPathComponent("usage.jsonl")
@@ -283,6 +303,7 @@ enum Usage {
     }()
     static func log(_ action: String, _ trigger: Trigger, app: String, ok: Bool, ms: Int, error: String?,
                     extra: [String: Any] = [:]) {
+        if UserDefaults.standard.bool(forKey: "DemoMode") { return }      // demo mode: sample data, nothing logged
         var row: [String: Any] = ["t": iso.string(from: Date()), "action": action, "via": trigger.rawValue,
                                   "app": app, "ok": ok, "ms": ms]
         row.merge(extra) { a, _ in a }
@@ -409,6 +430,19 @@ struct QueueItem: Codable, Identifiable, Equatable {
     var video: String
     var title = ""
     var channel = ""
+    var sentToYouTube: Date? = nil  // also put into his YouTube "Watch later" (kept here too)
+    var id: String { uid }
+}
+
+/// A queued video that has been played (watched.json): kept as his "watch later" history, never cleared automatically
+struct WatchedItem: Codable, Identifiable, Equatable {
+    var uid = UUID().uuidString
+    var video: String
+    var title = ""
+    var channel = ""
+    var watchedAt = Date()          // last time it was played
+    var time: Double = 0            // last position (s)
+    var dur: Double = 0
     var id: String { uid }
 }
 
@@ -463,17 +497,29 @@ final class TV: ObservableObject {
     // UI
     @Published var message = ""
     @Published var link = ""
-    @Published var queue: [QueueItem] = [] { didSet { saveQueue() } }
+    @Published var queue: [QueueItem] = [] { didSet { saveQueue() } }          // 待看 / To watch
+    @Published var watched: [WatchedItem] = [] { didSet { saveWatched() } }    // 看过 / Watched (newest first)
+    private var watchedProgressAt = Date.distantPast
     private var ytAt = Date()
     private var lastAdvance = Date.distantPast
     private var lastAction = Date.distantPast
     private let launchedAt = Date()
     private var startedVideo: String?        // the video we just started (not YouTube's autoplay)
     static let queueFile = usageDir.appendingPathComponent("queue.json")
-    static let spotFile = usageDir.appendingPathComponent("last_video.json")
+    static let spotFile = usageDir.appendingPathComponent("last_video.json")      // recent long videos (≤ 3)
+    static let watchedFile = usageDir.appendingPathComponent("watched.json")
     @Published var resumeOffer: Spot?       // "Back to previous video" button
+    /// "Back to previous video" candidates: the last 3 long videos (> 3 min), newest first; Shorts never replace them
+    @Published var recent: [Spot] = []
+    static let longVideo: Double = 180
+    /// The last playback state the TV itself reported in this Lounge session (nil right after (re)connecting).
+    /// Auto-advance needs a real Playing → ended of the same video; optimistic UI states never count.
+    private var lastReal: (video: String?, state: String)?
+    /// The video we are switching away from (for 20 s): its "ended" / replacement is our doing, not a finished video
+    private var leaving: (video: String?, until: Date)?
+    private var isLeaving: Bool { if let l = leaving, l.video != nil, Date() < l.until { return true }; return false }
     @Published var toast: String?           // toast at the bottom
-    @Published var undoRemove: (item: QueueItem, index: Int)?
+    @Published var undo: (() -> Void)?     // undo for the last removal (button in the toast)
     private var toastToken = 0
     private var server: LocalServer?
     private var current: Spot?              // latest reliable position
@@ -494,10 +540,27 @@ final class TV: ObservableObject {
             title = "Me at the zoo"; channel = "jawed"
             queue = [QueueItem(video: "dQw4w9WgXcQ", title: "Rick Astley - Never Gonna Give You Up (Official Video)", channel: "Rick Astley"),
                      QueueItem(video: "9bZkp7q19f0", title: "PSY - GANGNAM STYLE (강남스타일) M/V", channel: "officialpsy")]
-            return
+            watched = [WatchedItem(video: "kJQP7kiw5Fk", title: "Luis Fonsi - Despacito ft. Daddy Yankee", channel: "LuisFonsiVEVO",
+                                   watchedAt: Date().addingTimeInterval(-3600), time: 95, dur: 282)]
+            // `-DemoEvents <file>`: replay Lounge events (one JSON per line; {"sleep": s}) to test auto-advance without a TV
+            if let path = UserDefaults.standard.string(forKey: "DemoEvents") { replayDemo(path) }
         }
+        server = LocalServer { [weak self] url, whereTo, t in
+            guard let self else { return (500, "app not ready") }
+            return whereTo == "now" ? self.playNowFromBrowser(url: url, at: t) : self.addFromBrowser(url: url, next: whereTo == "next")
+        } onState: { [weak self] in self?.browserState() ?? [:]
+        } onSkip: { [weak self] forward, via in
+            guard let self else { return (500, "app not ready", [:]) }
+            return self.skip(forward: forward, via)
+        } onExt: { [weak self] kind, body in
+            guard let self else { return [:] }
+            if kind == "task" { return self.extTask ?? [:] }
+            self.extTaskDone(body); return [:]
+        }
+        server?.start()
+        if TV.demo { return }
         lounge.onEvent = { [weak self] e in self?.loungeEvent(e) }
-        lounge.onChange = { [weak self] in self?.ytConnected = self?.lounge.connected ?? false }
+        lounge.onChange = { [weak self] in self?.loungeChanged() }
         lounge.start()
         // Mac woke up → the old session is likely dead: reconnect right away; app activated without a session → same
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
@@ -510,33 +573,94 @@ final class TV: ObservableObject {
                 await self.poll()
             }
         }
-        server = LocalServer { [weak self] url, whereTo, t in
-            guard let self else { return (500, "app not ready") }
-            return whereTo == "now" ? self.playNowFromBrowser(url: url, at: t) : self.addFromBrowser(url: url, next: whereTo == "next")
-        } onState: { [weak self] in self?.browserState() ?? [:] }
-        server?.start()
-        if let d = try? Data(contentsOf: TV.queueFile),
-           let q = try? JSONDecoder().decode([QueueItem].self, from: d) { queue = q }
+        if let q: [QueueItem] = TV.loadList(TV.queueFile) { queue = q }
         for item in queue where item.title.isEmpty { fillTitle(item.uid) }
-        if let d = try? Data(contentsOf: TV.spotFile),
-           let sp = try? JSONDecoder().decode(Spot.self, from: d), Date().timeIntervalSince(sp.at) < 2 * 3600 {
-            current = sp
-            // At launch: if the TV no longer shows the last video (e.g. it was closed by accident), offer to go back
+        if let w: [WatchedItem] = TV.loadList(TV.watchedFile) { watched = w }
+        if let d = try? Data(contentsOf: TV.spotFile) {
+            // older versions saved one Spot (any length); now a list of long videos
+            if let list = try? JSONDecoder().decode([Spot].self, from: d) { recent = list }
+            else if let sp = try? JSONDecoder().decode(Spot.self, from: d), sp.dur > TV.longVideo { recent = [sp] }
+        }
+        if let sp = recent.first, Date().timeIntervalSince(sp.at) < 2 * 3600 {
+            // At launch: if the TV no longer shows the last long video (e.g. it was closed by accident), offer to go back
             Task {
                 try? await Task.sleep(nanoseconds: 8_000_000_000)
-                if self.ytVideo != sp.video, self.worthResuming(sp) { self.resumeOffer = sp }
+                if self.ytVideo != sp.video, self.worthResuming(sp), self.resumeOffer == nil { self.resumeOffer = sp }
             }
         }
+    }
+
+    /// Read a saved list. Every launch keeps a copy (<name>.backup.json). A file that can't be read is set aside
+    /// (<name>.unreadable-<time>.json) and the backup is used instead, so a bad file never turns into an empty list.
+    static func loadList<T: Decodable>(_ url: URL) -> [T]? {
+        let fm = FileManager.default
+        guard let d = try? Data(contentsOf: url) else { return nil }            // no file yet
+        let backup = url.deletingPathExtension().appendingPathExtension("backup.json")
+        if let list = try? JSONDecoder().decode([T].self, from: d) {
+            if !list.isEmpty { try? d.write(to: backup, options: .atomic) }
+            return list
+        }
+        let stamp = Int(Date().timeIntervalSince1970)
+        try? fm.copyItem(at: url, to: url.deletingPathExtension().appendingPathExtension("unreadable-\(stamp).json"))
+        if let b = try? Data(contentsOf: backup), let list = try? JSONDecoder().decode([T].self, from: b) { return list }
+        return nil
     }
 
     private func worthResuming(_ sp: Spot) -> Bool {
         sp.time > 10 && (sp.dur <= 0 || sp.time < sp.dur - 30)      // not worth it at the very start or end
     }
+    /// Remember the current position: long videos go into `recent` (≤ 3, saved), queued ones update their 看过 entry.
     private func saveSpot(force: Bool = false) {
         guard let current, force || Date().timeIntervalSince(spotSavedAt) > 5 else { return }
         spotSavedAt = Date()
+        if let i = watched.firstIndex(where: { $0.video == current.video }) {
+            watched[i].time = current.time
+            if current.dur > 0 { watched[i].dur = current.dur }
+        }
+        guard current.dur > TV.longVideo else { return }
+        recent.removeAll { $0.video == current.video }
+        recent.insert(current, at: 0)
+        if recent.count > 3 { recent.removeLast(recent.count - 3) }
+        if TV.demo { return }
         try? FileManager.default.createDirectory(at: usageDir, withIntermediateDirectories: true)
-        if let d = try? JSONEncoder().encode(current) { try? d.write(to: TV.spotFile, options: .atomic) }
+        if let d = try? JSONEncoder().encode(recent) { try? d.write(to: TV.spotFile, options: .atomic) }
+    }
+    /// The newest long video that isn't on screen now and is worth going back to
+    private func offerResume() {
+        guard resumeOffer == nil else { return }
+        if let sp = recent.first(where: { $0.video != ytVideo && worthResuming($0) }) { resumeOffer = sp }
+    }
+    private func saveWatched() {
+        if TV.demo { return }
+        try? FileManager.default.createDirectory(at: usageDir, withIntermediateDirectories: true)
+        if let d = try? JSONEncoder().encode(watched) { try? d.write(to: TV.watchedFile, options: .atomic) }
+    }
+    private func loungeChanged() {
+        ytConnected = lounge.connected
+        lastReal = nil                      // new session: the next state report is a starting point, not a change
+    }
+    /// Move a queued video to 看过 (newest first; one entry per video)
+    private func markWatched(_ item: QueueItem) {
+        let old = watched.first { $0.video == item.video }
+        watched.removeAll { $0.video == item.video }
+        watched.insert(WatchedItem(video: item.video, title: item.title.isEmpty ? old?.title ?? "" : item.title,
+                                   channel: item.channel.isEmpty ? old?.channel ?? "" : item.channel,
+                                   time: old?.time ?? 0, dur: old?.dur ?? 0), at: 0)
+    }
+    private func replayDemo(_ path: String) {
+        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return }
+        Task {
+            for line in text.split(separator: "\n") {
+                guard let e = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else { continue }
+                if let sec = e["sleep"] as? Double { try? await Task.sleep(nanoseconds: UInt64(sec * 1e9)); continue }
+                if e["press"] as? String == "next" { skip(forward: true, .click); continue }
+                switch e["ev"] as? String {
+                case "connected", "disconnected": lastReal = nil
+                default: loungeEvent(e)
+                }
+            }
+            FileHandle.standardError.write(Data("demo replay done: queue \(queue.count), watched \(watched.count)\n".utf8))
+        }
     }
 
     private func saveQueue() {
@@ -573,9 +697,7 @@ final class TV: ObservableObject {
         if needPower, di.0, let pm = firstMatch(#"<power-mode>([^<]*)"#, in: di.1) { powerOn = pm == "PowerOn" }
         let wasYouTube = appId == "837"
         appId = firstMatch(#"<app id="([^"]*)""#, in: a.body) ?? ""
-        if wasYouTube, appId != "837", let c = current, worthResuming(c), resumeOffer == nil {
-            resumeOffer = c                                    // left YouTube → offer to go back
-        }
+        if wasYouTube, appId != "837" { offerResume() }        // left YouTube → offer to go back
         app = firstMatch(#"<app[^>]*>([^<]*)</app>"#, in: a.body) ?? ""
         state = firstMatch(#"state="([a-z]+)""#, in: m.body) ?? ""
         ecpPos = (Int(firstMatch(#"<position>(\d+)"#, in: m.body) ?? "") ?? 0) / 1000
@@ -584,8 +706,9 @@ final class TV: ObservableObject {
     private func loungeEvent(_ e: [String: Any]) {
         switch e["ev"] as? String {
         case "now", "state":
-            let prevVideo = ytVideo, prevState = ytState, prevDur = ytDur
+            let prevVideo = ytVideo, prevDur = ytDur, prevReal = lastReal
             let prevPos = position(at: Date())
+            let prevSpot = current
             if let v = e["video"] as? String, !v.isEmpty, v != ytVideo {
                 ytVideo = v; ytDur = 0; title = ""; channel = ""; ytCC = nil; fetchTitle(v)
                 autoCaptionsOff(v)
@@ -594,25 +717,29 @@ final class TV: ObservableObject {
             if let d = e["dur"] as? Double, d > 0 { ytDur = d }
             if let s = e["state"] as? String {
                 ytState = s
+                lastReal = (ytVideo, s)
                 stateEvents.append((Date(), s, ytVideo))
                 if stateEvents.count > 50 { stateEvents.removeFirst(stateEvents.count - 50) }
             }
-            // video replaced (not by us, and the old one wasn't ending) → offer the saved position
-            if let prev = current, let v = ytVideo, v != prev.video, v != startedVideo,
+            // a long video replaced (not by us, and it wasn't ending) → offer the saved position
+            if let prev = prevSpot, let v = ytVideo, v != prev.video, v != startedVideo, prev.dur > TV.longVideo,
                worthResuming(prev), !(prevDur > 0 && prevPos > prevDur - 20) {
                 resumeOffer = prev
             }
-            if ytState == "Stopped", let c = current, worthResuming(c), resumeOffer == nil { resumeOffer = c }
+            if ytState == "Stopped" { offerResume() }
             if let v = ytVideo, let t = ytTime, t > 0, ["Playing", "Paused"].contains(ytState) {
                 current = Spot(video: v, time: t, speed: ytSpeed, dur: ytDur, title: title, at: Date())
                 if resumeOffer?.video == v { resumeOffer = nil }
                 saveSpot()
             }
-            // Video finished → next in the queue.
-            // "Finished" = Lounge state 0 (pyytlounge calls it Buffering; YouTube means ended),
-            // or YouTube jumped to a recommendation (the old one was ending and we didn't start the new one).
-            let ended = ytState == "Buffering" && prevState != "Buffering" && prevState != ""
-            let autoplayed = prevVideo != nil && ytVideo != prevVideo && ytVideo != startedVideo
+            // Video finished → next in the queue. Only on a change the TV itself reported in this session:
+            // the same video was Playing and now is ended (Lounge state 0; pyytlounge calls it Buffering),
+            // or it was Playing in its last 20 s and YouTube jumped to a recommendation we didn't start.
+            // The first report after the app starts or reconnects, and anything from unknown / Stopped, never counts.
+            let wasPlaying = prevReal?.state == "Playing" && prevReal?.video != nil && prevReal?.video == prevVideo
+            let ourSwitch = isLeaving && leaving?.video == prevVideo
+            let ended = wasPlaying && !ourSwitch && ytState == "Buffering" && ytVideo == prevVideo
+            let autoplayed = wasPlaying && !ourSwitch && ytVideo != prevVideo && ytVideo != startedVideo
                 && prevDur > 0 && prevPos > prevDur - 20
             if ended || autoplayed { advanceQueue() }
         case "cc":
@@ -799,27 +926,8 @@ final class TV: ObservableObject {
         resumeOffer = nil
         startedVideo = sp.video
         let t = Int(sp.time)
-        perform(via == .auto ? "auto_restore" : "restore_video", via, note: L("已回到刚才的视频", "Back to the previous video")) { [weak self] in
-            guard let self else { return (false, "") }
-            if self.isYouTube && self.lounge.connected {
-                let r = await self.lounge.send("play-video \(sp.video) \(t)")
-                guard r.0 else { return r }
-            } else {
-                let r = await ECP.shared.launch("837", contentId: sp.video)
-                guard r.0 else { return r }
-                for _ in 0..<40 {                       // YouTube cold start + Lounge reconnect: wait up to 20 s
-                    if self.lounge.connected && self.ytVideo == sp.video { break }
-                    try? await Task.sleep(nanoseconds: 500_000_000)
-                }
-                guard self.lounge.connected else { return (false, L("YouTube 打开了，但还没连上，没能跳到 \(TV.clock(sp.time))", "YouTube opened but isn't connected yet; couldn't jump to \(TV.clock(sp.time))")) }
-                _ = await self.lounge.send("seek \(t)")
-            }
-            if sp.speed != 1 {
-                try? await Task.sleep(nanoseconds: 1_500_000_000)
-                _ = await self.lounge.send("speed \(speedArg(sp.speed))")
-            }
-            return (true, "")
-        }
+        perform(via == .auto ? "auto_restore" : "restore_video", via, note: L("已回到刚才的视频", "Back to the previous video"),
+                playReliably(sp.video, at: t, speed: sp.speed))
     }
 
     /// New video → turn YouTube's captions off (once per video), unless the setting is off.
@@ -878,14 +986,84 @@ final class TV: ObservableObject {
         perform("play_url", via, note: L("已在电视上播放", "Playing on TV"), playVideo(first))
         link = ""
     }
-    /// Play a video: via Lounge if YouTube is open (no app relaunch), else launch YouTube over ECP with a contentId
-    private func playVideo(_ id: String) -> () async -> (Bool, String) {
+    /// Play a video from the start (see playReliably)
+    private func playVideo(_ id: String, onFail: (() -> Void)? = nil) -> () async -> (Bool, String) {
+        playReliably(id, at: 0, onFail: onFail)
+    }
+
+    /// Play a video so that it really starts. Route 1: Roku ECP launch with a contentId (LAN; reliable for Shorts —
+    /// Lounge setPlaylist once left a Short black, paused at 0.01 s). Route 2 (fallback): Lounge play-video.
+    /// "Started" = within a few seconds the TV reports this video playing (Lounge) or ECP reports play past 0 s;
+    /// otherwise the other route once; if that fails too, onFail (queue: skip to the next one).
+    /// A launch resets YouTube's speed, so the speed he had (or `speed`) is set again, and `sec` is sought to.
+    private func playReliably(_ id: String, at sec: Int = 0, speed: Double? = nil,
+                              onFail: (() -> Void)? = nil) -> () async -> (Bool, String) {
         startedVideo = id
-        let viaLounge = isYouTube && lounge.connected
-        return { [lounge] in
-            if viaLounge { return await lounge.send("play-video \(id)") }
-            return await ECP.shared.launch("837", contentId: id)
+        leaving = (ytVideo, Date().addingTimeInterval(20))
+        lastAdvance = Date()
+        let wantSpeed = speed ?? ytSpeed
+        let coldStart = !isYouTube
+        return { [weak self] in
+            guard let self else { return (false, "") }
+            var err = ""
+            for route in ["ecp", "lounge"] {
+                let t0 = Date()
+                let r: (Bool, String)
+                if route == "ecp" {
+                    r = await ECP.shared.launch("837", contentId: id)
+                } else {
+                    guard self.lounge.connected else { break }
+                    Usage.log("play_fallback", .auto, app: self.app, ok: true, ms: 0, error: nil, extra: ["route": "lounge"])
+                    r = await self.lounge.send(sec > 3 ? "play-video \(id) \(sec)" : "play-video \(id)")
+                }
+                guard r.0 else { err = r.1; continue }
+                let started = await self.waitStarted(id, since: t0, timeout: route == "ecp" && coldStart ? 15 : 4)
+                guard started else { err = L("停在 0 秒没动", "stuck at 0 s"); continue }
+                // the launch route starts at 0 and at normal speed: wait for the Lounge session, then seek / set speed
+                if route == "ecp" && (sec > 3 || wantSpeed != 1) {
+                    for _ in 0..<30 where !(self.lounge.connected && self.ytVideo == id) {
+                        try? await Task.sleep(nanoseconds: 500_000_000)
+                    }
+                    if sec > 3 { _ = await self.lounge.send("seek \(sec)") }
+                }
+                if wantSpeed != 1 {
+                    try? await Task.sleep(nanoseconds: 700_000_000)
+                    if self.ytSpeed != wantSpeed { _ = await self.lounge.send("speed \(speedArg(wantSpeed))") }
+                }
+                return (true, route)
+            }
+            Usage.log("play_failed", .auto, app: self.app, ok: false, ms: 0, error: err)
+            onFail?()
+            return (false, L("这个视频放不了（\(err)）", "This video wouldn't play (\(err))"))
         }
+    }
+
+    /// Did `id` start playing after t0? Lounge: this video reported Playing; ECP: player state play past 0 s.
+    private func waitStarted(_ id: String, since t0: Date, timeout: Double) async -> Bool {
+        while Date().timeIntervalSince(t0) < timeout {
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            if stateEvents.contains(where: { $0.at > t0 && $0.video == id && $0.state == "Playing" }) { return true }
+            let m = await ECP.shared.call("GET", "/query/media-player")
+            let pos = Int(firstMatch(#"<position>(\d+)"#, in: m.body) ?? "") ?? 0
+            if m.ok, firstMatch(#"state="([a-z]+)""#, in: m.body) == "play", pos > 500,
+               !(lounge.connected && ytVideo != nil && ytVideo != id) { return true }
+        }
+        return false
+    }
+
+    /// Play a queued video (moves it to 看过). If it won't play by either route, skip to the next queued one.
+    private func playQueued(_ item: QueueItem, _ action: String, _ via: Trigger, note: String, extra: [String: Any] = [:]) {
+        markWatched(item)
+        perform(action, via, note: note, extra: extra, playVideo(item.video, onFail: { [weak self] in
+            guard let self else { return }
+            let name = item.title.isEmpty ? item.video : item.title
+            self.showToast(L("「\(name)」放不了，已跳到下一个", "\"\(name)\" wouldn't play; skipped to the next one"), seconds: 6)
+            guard !self.queue.isEmpty else { return }
+            self.lastAdvance = Date()
+            let next = self.queue.removeFirst()
+            self.playQueued(next, "queue_play_next", .auto,
+                            note: L("接着播队列：\(next.title.isEmpty ? next.video : next.title)", "Next from queue: \(next.title.isEmpty ? next.video : next.title)"))
+        }))
     }
     func addToQueue(next: Bool, _ via: Trigger) {
         let ids = youtubeIds(in: link)
@@ -900,20 +1078,151 @@ final class TV: ObservableObject {
     }
     func playFromQueue(_ item: QueueItem, _ via: Trigger) {
         queue.removeAll { $0.uid == item.uid }
-        perform("queue_play", via, note: L("正在播放", "Playing"), playVideo(item.video))
+        playQueued(item, "queue_play", via, note: L("正在播放", "Playing"))
     }
     func removeFromQueue(_ item: QueueItem, _ via: Trigger) {
         guard let i = queue.firstIndex(where: { $0.uid == item.uid }) else { return }
         queue.remove(at: i)
-        undoRemove = (item, i)
+        undo = { [weak self] in self?.queue.insert(item, at: min(i, self?.queue.count ?? 0)) }
         showToast(L("已移出：\(item.title.isEmpty ? item.video : item.title)", "Removed: \(item.title.isEmpty ? item.video : item.title)"), seconds: 6)
         Usage.log("queue_remove", via, app: app, ok: true, ms: 0, error: nil)
     }
     func undoLastRemove() {
-        guard let u = undoRemove else { return }
-        queue.insert(u.item, at: min(u.index, queue.count))
-        undoRemove = nil; toast = nil
-        Usage.log("queue_undo_remove", .click, app: app, ok: true, ms: 0, error: nil)
+        guard let u = undo else { return }
+        u()
+        undo = nil; toast = nil
+        Usage.log("undo_remove", .click, app: app, ok: true, ms: 0, error: nil)
+    }
+
+    // ---- YouTube "Watch later" (WL) through the Chrome extension ----
+    // YouTube's Data API can't read or write WL (since 2016), so the extension does it inside a youtube.com tab
+    // with the browser's own sign-in (unofficial web endpoints; a YouTube redesign may break it). The app opens
+    // https://www.youtube.com/playlist?list=WL&tvremote=<id> in Chrome without bringing it forward; the extension
+    // fetches the job (GET /ext-task), runs it, posts the result (POST /ext-task-result) and closes the tab.
+
+    @Published var wlBusy = false
+    /// Menu: after sending to YouTube, take the videos off 待看 (off by default: they stay, marked)
+    static var wlRemoveAfterSend: Bool { UserDefaults.standard.bool(forKey: "WLRemoveAfterSend") }
+    fileprivate var extTask: [String: Any]?
+    private var extWaiter: CheckedContinuation<[String: Any], Never>?
+
+    fileprivate func extTaskDone(_ r: [String: Any]) {
+        guard let id = r["id"] as? String, id == extTask?["id"] as? String else { return }
+        extTask = nil
+        extWaiter?.resume(returning: r); extWaiter = nil
+    }
+
+    private func runInBrowser(_ job: [String: Any], timeout: Double = 90) async -> [String: Any] {
+        if TV.demo {      // sample answers, no browser
+            try? await Task.sleep(nanoseconds: 800_000_000)
+            if job["kind"] as? String == "wl_add" {
+                let v = job["videos"] as? [String] ?? []
+                return ["ok": true, "added": Array(v.dropFirst()), "skipped": Array(v.prefix(1))]
+            }
+            return ["ok": true, "videos": [["video": "dQw4w9WgXcQ", "title": "Rick Astley - Never Gonna Give You Up (Official Video)", "channel": "Rick Astley"],
+                                           ["video": "jNQXAC9IVRw", "title": "Me at the zoo", "channel": "jawed"]]]
+        }
+        let id = String(UUID().uuidString.prefix(8)).lowercased()
+        var job = job; job["id"] = id
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        p.arguments = ["-g", "-a", "Google Chrome", "https://www.youtube.com/playlist?list=WL&tvremote=\(id)"]
+        p.standardError = FileHandle.nullDevice
+        do { try p.run(); p.waitUntilExit() } catch {}
+        guard p.terminationStatus == 0 else { return ["ok": false, "error": L("打不开 Google Chrome", "Couldn't open Google Chrome")] }
+        extTask = job
+        return await withCheckedContinuation { c in
+            extWaiter = c
+            Task {
+                try? await Task.sleep(nanoseconds: UInt64(timeout * 1e9))
+                if self.extTask?["id"] as? String == id {
+                    self.extTask = nil
+                    self.extWaiter?.resume(returning: ["ok": false, "error": L("Chrome 扩展没响应（Chrome 要开着、扩展要是最新版）", "The Chrome extension didn't answer (is Chrome open and the extension up to date?)")])
+                    self.extWaiter = nil
+                }
+            }
+        }
+    }
+
+    /// 「全部转到 YouTube 稍后观看」: every video in 待看 → his YouTube Watch later (ones already there are skipped)
+    func sendToWatchLater(_ via: Trigger) {
+        let ids = queue.map(\.video)
+        guard !wlBusy, !ids.isEmpty else { return }
+        wlBusy = true
+        showToast(L("正在转到 YouTube 稍后观看…", "Sending to YouTube Watch later…"), seconds: 90)
+        let start = Date()
+        Task {
+            let r = await runInBrowser(["kind": "wl_add", "videos": ids])
+            wlBusy = false
+            let added = r["added"] as? [String] ?? [], skipped = r["skipped"] as? [String] ?? [], failed = r["failed"] as? [String] ?? []
+            let done = Set(added + skipped)
+            for i in queue.indices where done.contains(queue[i].video) { queue[i].sentToYouTube = Date() }
+            if TV.wlRemoveAfterSend { queue.removeAll { done.contains($0.video) } }
+            let ok = !done.isEmpty
+            var text = ok ? L("已加入 \(added.count) 条 / 跳过 \(skipped.count) 条已存在", "Added \(added.count) / skipped \(skipped.count) already there")
+                          : L("没成功：", "Didn't work: ") + (r["error"] as? String ?? "")
+            if ok, !failed.isEmpty { text += L(" / \(failed.count) 条失败", " / \(failed.count) failed") }
+            showToast(text, seconds: 6)
+            Usage.log("wl_send", via, app: app, ok: ok && failed.isEmpty, ms: Int(Date().timeIntervalSince(start) * 1000),
+                      error: ok ? nil : r["error"] as? String,
+                      extra: ["added": added.count, "skipped": skipped.count, "failed": failed.count, "removed": TV.wlRemoveAfterSend])
+        }
+    }
+
+    /// 「从 YouTube 导入」: his YouTube Watch later → end of 待看, in its order, without duplicates
+    func importWatchLater(_ via: Trigger) {
+        guard !wlBusy else { return }
+        wlBusy = true
+        showToast(L("正在读取 YouTube 稍后观看…", "Reading YouTube Watch later…"), seconds: 90)
+        let start = Date()
+        Task {
+            let r = await runInBrowser(["kind": "wl_read"])
+            wlBusy = false
+            guard r["ok"] as? Bool == true, let vids = r["videos"] as? [[String: Any]] else {
+                showToast(L("没成功：", "Didn't work: ") + (r["error"] as? String ?? ""), seconds: 6)
+                Usage.log("wl_import", via, app: app, ok: false, ms: Int(Date().timeIntervalSince(start) * 1000), error: r["error"] as? String)
+                return
+            }
+            var seen = Set(queue.map(\.video)), new: [QueueItem] = []
+            for v in vids {
+                guard let id = v["video"] as? String, !seen.contains(id) else { continue }
+                seen.insert(id)
+                new.append(QueueItem(video: id, title: v["title"] as? String ?? "", channel: v["channel"] as? String ?? "", sentToYouTube: Date()))
+            }
+            queue.append(contentsOf: new)
+            for item in new where item.title.isEmpty { fillTitle(item.uid) }
+            showToast(vids.isEmpty ? L("YouTube 稍后观看是空的", "YouTube Watch later is empty")
+                                   : L("已导入 \(new.count) 条 / 跳过 \(vids.count - new.count) 条已在待看", "Imported \(new.count) / skipped \(vids.count - new.count) already in To Watch"), seconds: 6)
+            Usage.log("wl_import", via, app: app, ok: true, ms: Int(Date().timeIntervalSince(start) * 1000), error: nil,
+                      extra: ["imported": new.count, "skipped": vids.count - new.count])
+        }
+    }
+
+    // ---- 看过 / Watched ----
+
+    /// Worth continuing from the last position (not at the very start or end)
+    func canContinue(_ w: WatchedItem) -> Bool { w.time > 10 && (w.dur <= 0 || w.time < w.dur - 15) }
+    /// Play a watched video again: from the last position (default when it is worth it) or from the start
+    func playWatched(_ w: WatchedItem, fromStart: Bool = false, _ via: Trigger) {
+        let sec = fromStart || !canContinue(w) ? 0 : Int(w.time)
+        if let i = watched.firstIndex(where: { $0.uid == w.uid }) {
+            var x = watched.remove(at: i); x.watchedAt = Date(); watched.insert(x, at: 0)
+        }
+        startedVideo = w.video
+        perform("watched_play", via, note: sec > 0 ? L("接着放（\(TV.clock(Double(sec)))）", "Continuing at \(TV.clock(Double(sec)))") : L("从头放", "Playing from the start"),
+                extra: ["from": sec > 0 ? "last" : "start"], playReliably(w.video, at: sec))
+    }
+    func removeWatched(_ w: WatchedItem, _ via: Trigger) {
+        guard let i = watched.firstIndex(where: { $0.uid == w.uid }) else { return }
+        watched.remove(at: i)
+        undo = { [weak self] in self?.watched.insert(w, at: min(i, self?.watched.count ?? 0)) }
+        showToast(L("已删除：\(w.title.isEmpty ? w.video : w.title)", "Deleted: \(w.title.isEmpty ? w.video : w.title)"), seconds: 6)
+        Usage.log("watched_remove", via, app: app, ok: true, ms: 0, error: nil)
+    }
+    func requeue(_ w: WatchedItem, _ via: Trigger) {
+        queue.append(QueueItem(video: w.video, title: w.title, channel: w.channel))
+        showToast(L("已加回待看", "Added back to To Watch"))
+        Usage.log("watched_requeue", via, app: app, ok: true, ms: 0, error: nil)
     }
     func moveQueue(from: IndexSet, to: Int, _ via: Trigger = .click, how: String = "drag") {
         queue.move(fromOffsets: from, toOffset: to)
@@ -931,7 +1240,7 @@ final class TV: ObservableObject {
         toast = text
         Task {
             try? await Task.sleep(nanoseconds: UInt64(seconds * 1e9))
-            if self.toastToken == mine { self.toast = nil; self.undoRemove = nil }
+            if self.toastToken == mine { self.toast = nil; self.undo = nil }
         }
     }
 
@@ -943,7 +1252,10 @@ final class TV: ObservableObject {
             now["time"] = position(at: Date()); now["duration"] = ytDur
         }
         let q = queue.prefix(5).map { ["video": $0.video, "title": $0.title, "channel": $0.channel] }
-        return ["now": now, "queue": Array(q), "queueCount": queue.count]
+        let next: [String: Any] = ["source": nextSource, "title": queue.first?.title ?? "", "enabled": canNext]
+        let w = watched.prefix(5).map { ["video": $0.video, "title": $0.title, "channel": $0.channel, "time": $0.time, "duration": $0.dur] as [String: Any] }
+        return ["now": now, "queue": Array(q), "queueCount": queue.count, "next": next,
+                "watched": Array(w), "watchedCount": watched.count]
     }
 
     /// "Play on TV now" from the Chrome extension: replaces what is playing (queue untouched),
@@ -953,20 +1265,7 @@ final class TV: ObservableObject {
         startedVideo = id
         let sec = Int(t)
         showToast(L("浏览器：正在电视上播", "Browser: playing on TV") + (sec > 3 ? " · \(TV.clock(t))" : ""))
-        perform("play_now_from_browser", .browser, note: L("正在电视上播", "Playing on TV")) { [weak self] in
-            guard let self else { return (false, "") }
-            if self.isYouTube && self.lounge.connected {
-                return await self.lounge.send(sec > 3 ? "play-video \(id) \(sec)" : "play-video \(id)")
-            }
-            let r = await ECP.shared.launch("837", contentId: id)
-            guard r.0, sec > 3 else { return r }
-            for _ in 0..<40 {                           // YouTube cold start + Lounge reconnect
-                if self.lounge.connected && self.ytVideo == id { break }
-                try? await Task.sleep(nanoseconds: 500_000_000)
-            }
-            if self.lounge.connected { _ = await self.lounge.send("seek \(sec)") }
-            return (true, "")
-        }
+        perform("play_now_from_browser", .browser, note: L("正在电视上播", "Playing on TV"), playReliably(id, at: sec))
         Task { if let info = await OEmbed.info(id) { self.showToast(L("正在电视上播：", "Playing on TV: ") + info.title) } }
         return (200, "playing")
     }
@@ -987,12 +1286,55 @@ final class TV: ObservableObject {
         }
         return (200, next ? "queued next" : "queued")
     }
+    /// What ⏭ plays: the queue's first video, else YouTube's own next (its up-next / autoplay pick).
+    var nextSource: String { queue.isEmpty ? "youtube" : "queue" }
+    var nextLabel: String {
+        if let q = queue.first { return q.title.isEmpty ? q.video : q.title }
+        return L("YouTube 推荐的下一个", "YouTube's own next video")
+    }
+    /// A queued video plays even outside YouTube; YouTube's own next / previous need the YouTube app.
+    var canNext: Bool { online && (!queue.isEmpty || isYouTube) }
+    var canPrev: Bool { isYouTube }
+
+    /// ⏭ Next: the first queued video (taken off the queue, like when a video ends), else YouTube's own next.
+    /// ⏮ Previous: YouTube's previous. Either way "Back to previous video" is offered as an undo.
+    @discardableResult
+    func skip(forward: Bool, _ via: Trigger) -> (Int, String, [String: Any]) {
+        let source = forward ? nextSource : "youtube"
+        guard forward ? canNext : canPrev else {
+            let why = online ? L("上一个 / 下一个只在 YouTube 打开时可用（队列是空的）", "Next / previous work only in YouTube (the queue is empty)")
+                             : L("连不上电视", "Can't reach the TV")
+            message = why
+            return (409, why, ["source": source])
+        }
+        // undo: the long video being left, at its current time
+        if hasNowPlaying, let v = ytVideo, ytDur > TV.longVideo {
+            let sp = Spot(video: v, time: position(at: Date()), speed: ytSpeed, dur: ytDur, title: title, at: Date())
+            if worthResuming(sp) { current = sp; saveSpot(force: true); resumeOffer = sp }
+        }
+        lastAdvance = Date()          // the switch can look like "ended" for a moment: don't also auto-advance
+        let action = forward ? "next" : "prev"
+        if forward, !queue.isEmpty {
+            let item = queue.removeFirst()
+            let name = item.title.isEmpty ? item.video : item.title
+            showToast(L("下一个：", "Next: ") + name)
+            playQueued(item, action, via, note: L("下一个：\(name)", "Next: \(name)"), extra: ["source": "queue"])
+            return (200, "next from queue", ["source": "queue", "title": item.title, "video": item.video])
+        }
+        startedVideo = nil
+        leaving = (ytVideo, Date().addingTimeInterval(20))
+        showToast(forward ? L("下一个：YouTube 推荐的下一个", "Next: YouTube's next video") : L("上一个", "Previous video"))
+        perform(action, via, note: forward ? L("已切到下一个", "Next video") : L("已切到上一个", "Previous video"),
+                extra: ["source": "youtube"], yt(forward ? "next" : "prev"))
+        return (200, forward ? "next from YouTube" : "previous", ["source": "youtube"])
+    }
+
     private func advanceQueue() {
-        guard !queue.isEmpty, Date().timeIntervalSince(lastAdvance) > 15 else { return }
+        guard !queue.isEmpty, Date().timeIntervalSince(lastAdvance) > 3 else { return }    // one advance per ending
         lastAdvance = Date()
         let item = queue.removeFirst()
-        perform("queue_play_next", .auto, note: L("接着播队列：\(item.title.isEmpty ? item.video : item.title)", "Next from queue: \(item.title.isEmpty ? item.video : item.title)"),
-                playVideo(item.video))
+        if TV.demo { FileHandle.standardError.write(Data("demo: auto-advance to \(item.video)\n".utf8)) }
+        playQueued(item, "queue_play_next", .auto, note: L("接着播队列：\(item.title.isEmpty ? item.video : item.title)", "Next from queue: \(item.title.isEmpty ? item.video : item.title)"))
     }
 
     /// Open the video's YouTube page in the default browser (optionally at a time)
@@ -1244,6 +1586,17 @@ struct NowPlaying: View {
                 .padding(.horizontal, 10).padding(.vertical, 6)
                 .background(Capsule().fill(Color.tvAccent.opacity(0.12)))
             }.buttonStyle(PressStyle())
+            let others = tv.recent.filter { $0.video != sp.video && $0.video != tv.ytVideo }
+            if !others.isEmpty {     // the other recent long videos (up to 3 kept)
+                Menu {
+                    ForEach(others, id: \.video) { o in
+                        Button("\(TV.clock(o.time))  \(o.title.isEmpty ? o.video : o.title)") { tv.restore(o, .menu) }
+                    }
+                } label: { Image(systemName: "chevron.down").font(.system(size: 10, weight: .bold)) }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .foregroundStyle(Color.tvAccent)
+                .help(L("更早看的长视频", "Earlier long videos"))
+            }
             Spacer(minLength: 0)
             Button { tv.resumeOffer = nil } label: {
                 Image(systemName: "xmark").font(.system(size: 10, weight: .bold)).foregroundStyle(.tertiary)
@@ -1395,7 +1748,7 @@ struct ContentView: View {
                 // Right: play queue
                 QueuePanel(tv: tv).frame(width: 272, height: 333)
             }
-            Text(L("空格 播放/暂停　方向键 移动　⏎ OK　⇧← / ⇧→ ±5 秒　− / + 音量　M 静音　C 字幕　⌫ 返回　·　队列：拖动排序，右键更多", "Space play/pause   Arrows move   ⏎ OK   ⇧← / ⇧→ ±5 s   − / + volume   M mute   C captions   ⌫ back   ·   Queue: drag to reorder, right-click for more"))
+            Text(L("空格 播放/暂停　方向键 移动　⏎ OK　⇧← / ⇧→ ±5 秒　− / + 音量　M 静音　C 字幕　N 下一个　⌫ 返回　·　队列：拖动排序，右键更多", "Space play/pause   Arrows move   ⏎ OK   ⇧← / ⇧→ ±5 s   − / + volume   M mute   C captions   N next   ⌫ back   ·   Queue: drag to reorder, right-click for more"))
                 .font(.system(size: 10.5)).foregroundStyle(.tertiary)
         }
         .padding(.horizontal, 24).padding(.bottom, 18).padding(.top, 3)
@@ -1406,7 +1759,7 @@ struct ContentView: View {
                 HStack(spacing: 10) {
                     Image(systemName: "checkmark.circle.fill").foregroundStyle(Color.tvAccent)
                     Text(t).font(.system(size: 12, weight: .medium)).lineLimit(1)
-                    if tv.undoRemove != nil {
+                    if tv.undo != nil {
                         Button(L("撤销", "Undo")) { tv.undoLastRemove() }
                             .buttonStyle(.plain).font(.system(size: 12, weight: .bold)).foregroundStyle(Color.tvAccent)
                     }
@@ -1463,6 +1816,12 @@ struct ContentView: View {
 
     var transport: some View {
         HStack(spacing: 0) {
+            Button { tv.skip(forward: false, .click) } label: {
+                Image(systemName: "backward.end.fill").font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+                    .frame(width: 26, height: 42).contentShape(Rectangle())
+            }.buttonStyle(PressStyle()).disabled(!tv.canPrev).help(L("上一个（P）", "Previous video (P)"))
+            .accessibilityLabel(L("上一个", "Previous video"))
             RoundButton(icon: "gobackward.30", size: 42, iconSize: 16) { tv.seek(-30, .click) }
                 .disabled(!tv.isYouTube).help(L("回退 30 秒", "Back 30 s")).frame(maxWidth: .infinity)
             RoundButton(icon: "gobackward.5", size: 46, iconSize: 18) { tv.seek(-5, .click) }
@@ -1480,6 +1839,9 @@ struct ContentView: View {
                 .disabled(!tv.isYouTube).help(L("快进 5 秒（⇧→）", "Forward 5 s (⇧→)")).frame(maxWidth: .infinity)
             RoundButton(icon: "goforward.30", size: 42, iconSize: 16) { tv.seek(30, .click) }
                 .disabled(!tv.isYouTube).help(L("快进 30 秒", "Forward 30 s")).frame(maxWidth: .infinity)
+            RoundButton(icon: "forward.end.fill", size: 42, iconSize: 15) { tv.skip(forward: true, .click) }
+                .disabled(!tv.canNext).help(L("下一个（N）：", "Next (N): ") + tv.nextLabel)
+                .accessibilityLabel(L("下一个", "Next video")).frame(maxWidth: .infinity)
         }
     }
 
@@ -1521,18 +1883,71 @@ struct ContentView: View {
 
 struct QueuePanel: View {
     @ObservedObject var tv: TV
+    @AppStorage("QueueTab") var tab = "queue"       // queue = 待看, watched = 看过
+    func tabButton(_ id: String, _ name: String, _ n: Int) -> some View {
+        Button { tab = id } label: {
+            HStack(spacing: 5) {
+                Text(name).font(.system(size: 13, weight: .semibold))
+                if n > 0 { Text("\(n)").font(.system(size: 10.5, weight: .bold)).opacity(0.7) }
+            }
+            .foregroundStyle(tab == id ? Color.white : Color.secondary)
+            .padding(.horizontal, 10).frame(height: 24)
+            .background(Capsule().fill(tab == id ? Color.tvAccent : Color.clear))
+        }.buttonStyle(PressStyle())
+    }
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text(L("接下来", "Up Next")).font(.system(size: 14, weight: .semibold))
-                if !tv.queue.isEmpty {
-                    Text("\(tv.queue.count)").font(.system(size: 11, weight: .bold)).foregroundStyle(.secondary)
-                        .padding(.horizontal, 6).padding(.vertical, 1)
-                        .background(Capsule().fill(Color.primary.opacity(0.07)))
-                }
+            HStack(spacing: 2) {
+                tabButton("queue", L("待看", "To Watch"), tv.queue.count)
+                tabButton("watched", L("看过", "Watched"), tv.watched.count)
                 Spacer()
+                if tv.wlBusy { ProgressView().controlSize(.small).padding(.trailing, 4) }
+                Menu {
+                    Button(L("全部转到 YouTube 稍后观看", "Send All to YouTube Watch Later")) { tv.sendToWatchLater(.menu) }
+                        .disabled(tv.queue.isEmpty || tv.wlBusy)
+                    Button(L("从 YouTube 稍后观看导入", "Import from YouTube Watch Later")) { tv.importWatchLater(.menu) }
+                        .disabled(tv.wlBusy)
+                    Divider()
+                    Toggle(L("转出后从本地待看移走", "Remove from To Watch After Sending"), isOn: Binding(
+                        get: { TV.wlRemoveAfterSend }, set: { UserDefaults.standard.set($0, forKey: "WLRemoveAfterSend") }))
+                } label: {
+                    Image(systemName: "ellipsis").font(.system(size: 12, weight: .bold)).foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24).contentShape(Rectangle())
+                }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .help(L("和 YouTube 稍后观看同步（通过 Chrome 扩展）", "Sync with YouTube Watch later (through the Chrome extension)"))
             }
-            .padding(.horizontal, 14).padding(.top, 13).padding(.bottom, 6)
+            .padding(3).background(Capsule().fill(Color.primary.opacity(0.05)))
+            .padding(.horizontal, 12).padding(.top, 12).padding(.bottom, 6)
+            if tab == "watched" { watchedList } else { queueList }
+        }
+        .raised(RoundedRectangle(cornerRadius: 20, style: .continuous))
+    }
+
+    @ViewBuilder var watchedList: some View {
+        if tv.watched.isEmpty {
+            VStack(spacing: 8) {
+                Image(systemName: "clock.arrow.circlepath").font(.system(size: 26, weight: .light)).foregroundStyle(.tertiary)
+                Text(L("还没有看过的", "Nothing watched yet")).font(.system(size: 13, weight: .medium)).foregroundStyle(.secondary)
+                Text(L("待看里的视频播过后会留在这里，可以再放或接着放。", "Videos from To Watch stay here after they play, to replay or continue."))
+                    .font(.system(size: 11)).foregroundStyle(.tertiary).multilineTextAlignment(.center)
+            }
+            .padding(.horizontal, 22)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            List {
+                ForEach(tv.watched) { w in
+                    WatchedRow(tv: tv, item: w)
+                        .listRowInsets(EdgeInsets(top: 4, leading: 6, bottom: 4, trailing: 6))
+                        .listRowSeparator(.hidden)
+                }
+            }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+        }
+    }
+
+    @ViewBuilder var queueList: some View {
             if tv.queue.isEmpty {
                 VStack(spacing: 8) {
                     Image(systemName: "list.bullet.rectangle").font(.system(size: 26, weight: .light)).foregroundStyle(.tertiary)
@@ -1556,8 +1971,60 @@ struct QueuePanel: View {
                 .listStyle(.plain)
                 .scrollContentBackground(.hidden)
             }
+    }
+}
+
+struct WatchedRow: View {
+    @ObservedObject var tv: TV
+    let item: WatchedItem
+    @State var hover = false
+    static let rel: RelativeDateTimeFormatter = {
+        let f = RelativeDateTimeFormatter(); f.unitsStyle = .short
+        f.locale = Locale(identifier: zhUI ? "zh_CN" : "en_US"); return f
+    }()
+    var body: some View {
+        let more = tv.canContinue(item)
+        HStack(spacing: 9) {
+            ZStack(alignment: .bottomLeading) {
+                AsyncImage(url: URL(string: "https://i.ytimg.com/vi/\(item.video)/mqdefault.jpg")) { img in
+                    img.resizable().aspectRatio(contentMode: .fill)
+                } placeholder: { Color.primary.opacity(0.08) }
+                .frame(width: 68, height: 38)
+                if item.dur > 0 {      // how far he got
+                    Rectangle().fill(Color.tvAccent).frame(width: 68 * min(1, item.time / item.dur), height: 2.5)
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.title.isEmpty ? item.video : item.title)
+                    .font(.system(size: 12, weight: .medium)).lineLimit(2)
+                Text(WatchedRow.rel.localizedString(for: item.watchedAt, relativeTo: Date())
+                     + (more ? " · " + TV.clock(item.time) + (item.dur > 0 ? " / " + TV.clock(item.dur) : "") : ""))
+                    .font(.system(size: 10.5).monospacedDigit()).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer(minLength: 0)
+            Button { tv.removeWatched(item, .click) } label: {
+                Image(systemName: "xmark").font(.system(size: 10, weight: .bold))
+                    .frame(width: 18, height: 18).background(Circle().fill(Color.primary.opacity(0.06)))
+            }
+            .buttonStyle(PressStyle()).foregroundStyle(.secondary).help(L("删除（可撤销）", "Delete (undo in the toast)"))
+            .opacity(hover ? 1 : 0)
         }
-        .raised(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .padding(6)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.primary.opacity(hover ? 0.06 : 0)))
+        .contentShape(Rectangle())
+        .onHover { hover = $0 }
+        .onTapGesture { tv.playWatched(item, .click) }
+        .help(more ? L("点一下：从 \(TV.clock(item.time)) 接着放（右键：从头放）", "Click: continue at \(TV.clock(item.time)) (right-click: from the start)")
+                   : L("点一下：再放一遍", "Click: play again"))
+        .contextMenu {
+            if more { Button(L("从 \(TV.clock(item.time)) 接着放", "Continue at \(TV.clock(item.time))")) { tv.playWatched(item, .menu) } }
+            Button(L("从头放", "Play from the Start")) { tv.playWatched(item, fromStart: true, .menu) }
+            Button(L("加回待看", "Add Back to To Watch")) { tv.requeue(item, .menu) }
+            Button(L("在浏览器里打开", "Open in Browser")) { tv.openOnYouTube(item.video, at: more ? item.time : nil, .menu) }
+            Divider()
+            Button(L("删除", "Delete")) { tv.removeWatched(item, .menu) }
+        }
     }
 }
 
@@ -1583,8 +2050,14 @@ struct QueueRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(item.title.isEmpty ? item.video : item.title)
                     .font(.system(size: 12, weight: .medium)).lineLimit(2)
-                if !item.channel.isEmpty {
-                    Text(item.channel).font(.system(size: 10.5)).foregroundStyle(.secondary).lineLimit(1)
+                if !item.channel.isEmpty || item.sentToYouTube != nil {
+                    HStack(spacing: 4) {
+                        if item.sentToYouTube != nil {
+                            Image(systemName: "clock.badge.checkmark").font(.system(size: 9.5)).foregroundStyle(Color.tvAccent)
+                                .help(L("也在 YouTube 稍后观看里", "Also in YouTube Watch later"))
+                        }
+                        Text(item.channel).font(.system(size: 10.5)).foregroundStyle(.secondary).lineLimit(1)
+                    }
                 }
             }
             Spacer(minLength: 0)
@@ -1645,6 +2118,8 @@ struct KeyCatcher: NSViewRepresentable {
             case 24, 69: action = { tv.key("VolumeUp", "vol_up", .keyboard) }   // = + / keypad +
             case 27, 78: action = { tv.key("VolumeDown", "vol_down", .keyboard) } // - / keypad -
             case 8: action = { tv.toggleCC(.keyboard) }                         // C
+            case 45: action = { tv.skip(forward: true, .keyboard) }             // N next
+            case 35: action = { tv.skip(forward: false, .keyboard) }            // P previous
             case 46: action = { tv.key("VolumeMute", "mute", .keyboard, note: L("已切换静音", "Mute toggled")) } // M
             default: break
             }
@@ -1711,9 +2186,16 @@ struct TVRemoteApp: App {
                 }
                 CommandMenu(L("电视", "TV")) {
                     Button(L("播放 / 暂停", "Play / Pause")) { tv.togglePlay(.menu) }
+                    Button(L("下一个", "Next Video")) { tv.skip(forward: true, .menu) }
+                    Button(L("上一个", "Previous Video")) { tv.skip(forward: false, .menu) }
                     Button(L("静音 / 取消静音", "Mute / Unmute")) { tv.key("VolumeMute", "mute", .menu, note: L("已切换静音", "Mute toggled")) }
                     Button(L("打开 YouTube", "Open YouTube")) { tv.openYouTube(.menu) }
                     Button(L("字幕 开 / 关", "Captions On / Off")) { tv.toggleCC(.menu) }
+                    Menu(L("回到最近的长视频", "Back to a Recent Long Video")) {
+                        ForEach(tv.recent, id: \.video) { o in
+                            Button("\(TV.clock(o.time))  \(o.title.isEmpty ? o.video : o.title)") { tv.restore(o, .menu) }
+                        }
+                    }.disabled(tv.recent.isEmpty)
                     Toggle(L("新视频默认关闭字幕", "Captions Off for New Videos"), isOn: Binding(
                         get: { TV.autoCaptionsOff }, set: { UserDefaults.standard.set($0, forKey: "AutoCaptionsOff") }))
                     Divider()

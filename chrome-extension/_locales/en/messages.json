@@ -24,7 +24,7 @@
     "message": "On the TV"
   },
   "upNext": {
-    "message": "Up next"
+    "message": "To watch"
   },
   "settings": {
     "message": "Settings"
@@ -61,5 +61,14 @@
   },
   "reloadNeeded": {
     "message": "A new version is ready: open chrome://extensions and press reload on TV Remote once."
+  },
+  "nextPrefix": {
+    "message": "Next on TV:"
+  },
+  "youtubeNext": {
+    "message": "YouTube's own next video"
+  },
+  "watched": {
+    "message": "Watched"
   }
 }

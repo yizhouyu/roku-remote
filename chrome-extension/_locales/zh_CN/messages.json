@@ -24,7 +24,7 @@
     "message": "电视上"
   },
   "upNext": {
-    "message": "接下来"
+    "message": "待看"
   },
   "settings": {
     "message": "设置"
@@ -61,5 +61,14 @@
   },
   "reloadNeeded": {
     "message": "有新版本：请打开 chrome://extensions，在 TV Remote 上点一次刷新。"
+  },
+  "nextPrefix": {
+    "message": "电视上下一个："
+  },
+  "youtubeNext": {
+    "message": "YouTube 推荐的下一个"
+  },
+  "watched": {
+    "message": "看过"
   }
 }

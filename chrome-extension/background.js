@@ -104,3 +104,32 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
   if (msg === "checkUpdate") { checkUpdate().then(reply); return true; }
 });
 checkUpdate();
+
+// ---- YouTube "Watch later" jobs from the app. The app opens
+// https://www.youtube.com/playlist?list=WL&tvremote=<job id> in the background; that tab has the browser's own
+// YouTube sign-in. Here the job is fetched from the app, run in that tab (watch_later.js, page context),
+// the result posted back, and the tab closed. Nothing is stored; no cookie leaves the page.
+importScripts("watch_later.js");
+const JOB_RE = /[?&#]tvremote=([\w-]+)/;
+chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
+  const m = (info.url || tab.url || "").match(JOB_RE);
+  if (m) await chrome.storage.session.set({ ["job" + tabId]: m[1] });
+  if (info.status !== "complete") return;
+  const key = "job" + tabId;
+  const id = (await chrome.storage.session.get(key))[key];
+  if (!id) return;
+  await chrome.storage.session.remove(key);
+  const { token } = await chrome.storage.local.get("token");
+  const headers = { "Content-Type": "application/json", "X-TV-Token": token || "" };
+  let result;
+  try {
+    const job = await (await fetch(`${API}/ext-task`, { headers })).json();
+    if (job.id !== id) return;                  // an old or foreign tab: leave it alone
+    const [res] = await chrome.scripting.executeScript({ target: { tabId }, world: "MAIN", func: tvRemoteWatchLater, args: [job] });
+    result = res?.result || { ok: false, error: "no result from the YouTube tab" };
+  } catch (e) {
+    result = { ok: false, error: String(e.message || e) };
+  }
+  try { await fetch(`${API}/ext-task-result`, { method: "POST", headers, body: JSON.stringify({ ...result, id }) }); } catch (e) {}
+  chrome.tabs.remove(tabId).catch(() => {});
+});

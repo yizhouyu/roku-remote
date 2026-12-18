@@ -2,7 +2,8 @@
 
 Usage: yt_lounge.py <screenId|-> <command>
   speed <0.25-2.0> | pause | play | seek <seconds> | seek-rel <+-seconds> | volume <0-100> | now
-  play-video <id> [start-seconds] | add-video <id> | cc off | cc on [language]
+  play-video <id> [start-seconds] | add-video <id> | next | prev | cc off | cc on [language]
+  next / prev: YouTube's own next video (its up-next / autoplay pick) and previous video
   watch    long-running: prints one JSON event per line (now / state / speed / connected / disconnected /
            ok / err) and reads commands from stdin, one per line, same words as above. The TV Remote app uses it.
 
@@ -148,6 +149,8 @@ async def run_command(api, now, words):
         if len(words) > 2:   # optional start time: setPlaylist with currentTime starts it there
             return await api._command("setPlaylist", {"videoId": arg, "currentTime": words[2], "currentIndex": "-1"}), ""
         return await api.play_video(arg), "" 
+    if cmd == "next": return await api.next(), ""                         # YouTube's own up-next
+    if cmd == "prev": return await api.previous(), ""
     if cmd == "add-video": return await api._command("addVideo", {"videoId": arg}), ""  # TV's own up-next queue
     if cmd == "cc":
         if not now.video: return False, "no video"

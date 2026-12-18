@@ -50,6 +50,15 @@ function render(state) {
                                   : Object.assign(document.createElement("div"), { className: "empty", textContent: n.app ? `${n.app}` : M("nothing") }));
   const q = state.queue || [];
   $("queue").replaceChildren(...(q.length ? q.map((v) => row(v)) : [Object.assign(document.createElement("div"), { className: "empty", textContent: M("queueEmpty") })]));
+  // 看过: queued videos that have played (kept), with how far he got
+  const w = state.watched || [];
+  $("hWatched").hidden = !w.length;
+  $("watched").replaceChildren(...w.map((v) => row(v, v.duration ? `${clock(v.time)} / ${clock(v.duration)}` : "")));
+  if (state.watchedCount > w.length) $("watched").append(Object.assign(document.createElement("div"), { className: "empty", textContent: `+${state.watchedCount - w.length}` }));
+  // ⏭: the queue's first video, else YouTube's own next
+  const nx = state.next || {};
+  $("skip").hidden = !nx.enabled;
+  $("skip").title = M("nextPrefix") + " " + (nx.source === "queue" ? (nx.title || (q[0] && q[0].video) || "") : M("youtubeNext"));
   if (state.queueCount > q.length) $("queue").append(Object.assign(document.createElement("div"), { className: "empty", textContent: `+${state.queueCount - q.length}` }));
 }
 
@@ -74,17 +83,30 @@ async function send(where) {
   }
 }
 
+async function skip() {
+  $("skip").disabled = true;
+  try {
+    const r = await api("/next", { via: "browser" });
+    $("feedback").className = ""; $("feedback").textContent = M("sent");
+    setTimeout(() => refresh(), 1500);
+  } catch (e) {
+    $("feedback").className = "err"; $("feedback").textContent = `${M("failed")}: ${e.message}`;
+  }
+  setTimeout(() => { $("skip").disabled = false; }, 1500);
+}
+
 async function refresh() {
   try { render(await api("/state")); } catch (e) {}
 }
 
 async function main() {
   chrome.runtime.sendMessage("checkUpdate").catch(() => {});   // reloads the extension if a newer copy is on disk
-  for (const [id, k] of [["now", "playNowShort"], ["next", "playNextShort"], ["end", "addShort"], ["hNow", "nowOnTV"], ["hNext", "upNext"], ["settingsLink", "settings"]])
+  for (const [id, k] of [["now", "playNowShort"], ["next", "playNextShort"], ["end", "addShort"], ["hNow", "nowOnTV"], ["hNext", "upNext"], ["hWatched", "watched"], ["settingsLink", "settings"]])
     $(id).textContent = M(k);
   $("link").placeholder = M("pasteLink");
   for (const a of [$("toSettings"), $("settingsLink")]) a.onclick = (e) => { e.preventDefault(); chrome.runtime.openOptionsPage(); };
   for (const w of ["now", "next", "end"]) $(w).onclick = () => send(w);
+  $("skip").onclick = skip;
 
   ({ token = "" } = await chrome.storage.local.get("token"));
   if (!token) return setup(M("notPaired"));

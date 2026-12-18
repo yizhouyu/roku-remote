@@ -16,8 +16,9 @@ NAMES = {
     "back": "返回", "home": "主页", "open_youtube": "打开 YouTube", "play_url": "播链接",
     "power_on": "开机", "power_off": "关机", "captions": "字幕",
     "queue_add": "加入队列", "queue_play_next": "播队列下一个", "queue_remove": "移出队列", "queue_play": "点播队列",
+    "next": "下一个", "prev": "上一个",
 }
-VIA = {"click": "鼠标", "keyboard": "键盘", "menu": "菜单"}
+VIA = {"click": "鼠标", "keyboard": "键盘", "menu": "菜单", "auto": "自动", "browser": "浏览器", "cli": "命令行"}
 REPEAT_GAP = 2.5    # 秒：同一个键间隔小于它算「连按」
 SEQ_GAP = 10        # 秒：两个不同操作间隔小于它算「连续操作」
 
@@ -71,6 +72,11 @@ def main():
     for a, n in cnt.most_common():
         how = "、".join(f"{VIA.get(k, k)} {v}" for k, v in via[a].most_common())
         print(f"{name(a):<10}{n:>5}  {n / total:5.1%}  {bar(n, top)}  （{how}）")
+
+    # 下一个：放的是队列里的，还是 YouTube 自己的下一个
+    src = Counter(r.get("source", "?") for r in rows if r["action"] == "next")
+    if src:
+        print("\n下一个：" + "、".join(f"{ {'queue': '队列', 'youtube': 'YouTube 推荐'}.get(k, k)} {v}" for k, v in src.most_common()))
 
     # 2. 时段
     print("\n## 时段分布\n")
