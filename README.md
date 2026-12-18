@@ -51,7 +51,7 @@ cd roku-remote
 
 The app listens on `127.0.0.1:47615` only and rejects requests without the key. The extension updates itself when you rebuild (it reloads when the copy on disk is newer). The popup shows the TV, *To watch* and *Watched*, with a small ⏭.
 
-**Watch later sync is unofficial.** YouTube's Data API can't read or write *Watch later* (since 2016), so the extension uses the YouTube website's own internal endpoints (`youtubei/v1/browse`, `browse/edit_playlist`) inside a youtube.com tab, signed in as whoever is signed in to YouTube in that Chrome. The app opens that tab in the background, the extension does the job and closes it. No cookie or credential is stored anywhere. A YouTube redesign may break it.
+**Watch later sync is unofficial.** YouTube's Data API can't read or write *Watch later* (since 2016), so the extension uses the YouTube website's own internal endpoints (`youtubei/v1/browse`, `browse/edit_playlist`) inside a youtube.com tab, signed in as whoever is signed in to YouTube in that Chrome. The app opens that tab in the background, the extension does the job and closes it. No cookie or credential is stored anywhere. A YouTube redesign may break it. Scripts can use the same path: `POST 127.0.0.1:47615/watch-later` with `{"kind": "read" | "add" | "remove", "videos": [id, …]}` and the `X-TV-Token` header.
 
 ## CLI
 

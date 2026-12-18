@@ -198,6 +198,8 @@ final class LocalServer {
     private let onSkip: @MainActor (Bool, Trigger) -> (Int, String, [String: Any])
     /// The Chrome extension's side of a Watch later job: "task" → the pending job; "result" (body) → its outcome
     private let onExt: @MainActor (String, [String: Any]) -> [String: Any]
+    /// POST /watch-later {kind: "read" | "add" | "remove", videos: [id]}: run a Watch later job now, answer its result
+    var onWatchLater: (@MainActor ([String: Any]) async -> [String: Any])?
     init(onQueue: @escaping @MainActor (String, String, Double) -> (Int, String),
          onState: @escaping @MainActor () -> [String: Any],
          onSkip: @escaping @MainActor (Bool, Trigger) -> (Int, String, [String: Any]),
@@ -274,6 +276,12 @@ final class LocalServer {
             let whereTo = j["where"] as? String ?? "end"
             let t = (j["t"] as? Double) ?? 0
             Task { @MainActor in let (code, msg) = self.onQueue(url, whereTo, t); send(code, msg) }
+        case ("POST", "/watch-later"):
+            let j = (try? JSONSerialization.jsonObject(with: r.body) as? [String: Any]) ?? [:]
+            Task { @MainActor in
+                let res = await self.onWatchLater?(j) ?? ["ok": false, "error": "not ready"]
+                send(res["ok"] as? Bool == true ? 200 : 502, res["error"] as? String ?? "", res)
+            }
         case ("GET", "/ext-task"): Task { @MainActor in send(200, "", self.onExt("task", [:])) }
         case ("POST", "/ext-task-result"):
             let j = (try? JSONSerialization.jsonObject(with: r.body) as? [String: Any]) ?? [:]
@@ -556,6 +564,16 @@ final class TV: ObservableObject {
             guard let self else { return [:] }
             if kind == "task" { return self.extTask ?? [:] }
             self.extTaskDone(body); return [:]
+        }
+        server?.onWatchLater = { [weak self] j in
+            guard let self else { return [:] }
+            let kind = j["kind"] as? String ?? ""
+            guard ["read", "add", "remove"].contains(kind) else { return ["ok": false, "error": "kind: read | add | remove"] }
+            let start = Date()
+            let r = await self.runInBrowser(["kind": "wl_" + kind, "videos": j["videos"] as? [String] ?? []])
+            Usage.log("wl_\(kind)", .cli, app: self.app, ok: r["ok"] as? Bool == true, ms: Int(Date().timeIntervalSince(start) * 1000),
+                      error: r["error"] as? String)
+            return r
         }
         server?.start()
         if TV.demo { return }
@@ -1122,6 +1140,7 @@ final class TV: ObservableObject {
             return ["ok": true, "videos": [["video": "dQw4w9WgXcQ", "title": "Rick Astley - Never Gonna Give You Up (Official Video)", "channel": "Rick Astley"],
                                            ["video": "jNQXAC9IVRw", "title": "Me at the zoo", "channel": "jawed"]]]
         }
+        if extTask != nil { return ["ok": false, "error": L("上一个稍后观看任务还没完成", "Another Watch later job is still running")] }
         let id = String(UUID().uuidString.prefix(8)).lowercased()
         var job = job; job["id"] = id
         let p = Process()
