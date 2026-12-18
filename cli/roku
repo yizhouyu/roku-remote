@@ -1,0 +1,72 @@
+#!/bin/sh
+# roku — control a Roku TV on your LAN over Roku ECP, and the YouTube app on it over the YouTube Lounge API.
+# Usage:
+#   roku ip                     print the TV's address (SSDP discovery; cached; or set ROKU_IP)
+#   roku status                 power, active app, player state and position
+#   roku apps                   installed apps (id name)
+#   roku key <Key> [n]          press a key n times (Play, Home, Back, Up, Down, Left, Right, Select,
+#                               VolumeUp, VolumeDown, VolumeMute, PowerOff, PowerOn, InputHDMI1, ...)
+#   roku launch <appId> [contentId]   open an app; with YouTube (837) a contentId is a video ID and plays it
+#   roku youtube <videoId|url>  play a YouTube video
+#   roku pause | play           pause or resume only if needed (YouTube: via Lounge, no control-bar popup)
+#   roku yt speed <x> | seek <s> | seek-rel <±s> | volume <0-100> | now | play-video <id> [s] | add-video <id> | watch
+#                               inside the YouTube app (Lounge API; YouTube must have been opened once)
+set -e
+DIR="${ROKU_REMOTE_CACHE:-$HOME/Library/Caches/roku-remote}"
+mkdir -p "$DIR"
+CACHE="$DIR/ip"
+
+alive() { curl -s -m 3 -o /dev/null "http://$1:8060/query/device-info"; }
+
+find_ip() {
+  for c in "$ROKU_IP" "$(cat "$CACHE" 2>/dev/null)"; do
+    [ -n "$c" ] && alive "$c" && { echo "$c"; return; }
+  done
+  ip=$(python3 -I - <<'PY'
+import socket, re
+m = b'M-SEARCH * HTTP/1.1\r\nHost: 239.255.255.250:1900\r\nMan: "ssdp:discover"\r\nST: roku:ecp\r\nMX: 2\r\n\r\n'
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(4)
+s.sendto(m, ('239.255.255.250', 1900))
+try:
+    d, a = s.recvfrom(2048)
+    loc = re.search(rb'LOCATION: http://([0-9.]+):8060', d, re.I)
+    print(loc.group(1).decode() if loc else a[0])
+except socket.timeout:
+    pass
+PY
+)
+  [ -n "$ip" ] || { echo "TV not found on the LAN (is it on, on the same network, and is Settings > System > Advanced system settings > Control by mobile apps not Disabled?)" >&2; exit 1; }
+  echo "$ip" > "$CACHE"; echo "$ip"
+}
+
+IP=$(find_ip); U="http://$IP:8060"
+state() { curl -s -m 5 "$U/query/media-player" | grep -oE 'state="[a-z]+"' | cut -d'"' -f2; }
+app_id() { curl -s -m 5 "$U/query/active-app" | grep -oE '<app id="[^"]+"' | cut -d'"' -f2; }
+
+case "$1" in
+  ip) echo "$IP" ;;
+  status)
+    curl -s -m 5 "$U/query/device-info" | grep -oE '<(power-mode|ecp-setting-mode)>[^<]*' | sed 's/<//;s/>/: /'
+    curl -s -m 5 "$U/query/active-app" | grep -oE '<app[^>]*>[^<]*' | sed -E 's/.*id="([^"]*)".*>(.*)/active-app: \2 (\1)/'
+    curl -s -m 5 "$U/query/media-player" | grep -oE 'state="[a-z]+"|<position>[^<]*|<duration>[^<]*' | sed 's/<//;s/>/: /' ;;
+  apps) curl -s -m 5 "$U/query/apps" | grep -oE 'id="[0-9a-z_]+"[^>]*>[^<]+' | sed -E 's/id="([^"]+)"[^>]*>/\1 /' ;;
+  key) n=${3:-1}; i=0; while [ $i -lt "$n" ]; do curl -s -m 5 -X POST "$U/keypress/$2" -o /dev/null; i=$((i+1)); sleep 0.4; done ;;
+  launch) q=""; [ -n "$3" ] && q="?contentId=$3&mediaType=movie"; curl -s -m 5 -X POST "$U/launch/$2$q" -o /dev/null -w 'launch %{http_code}\n' ;;
+  youtube) id=$(echo "$2" | sed -E 's#.*(v=|youtu\.be/|shorts/|live/)##; s#[?&].*##'); curl -s -m 5 -X POST "$U/launch/837?contentId=$id&mediaType=movie" -o /dev/null -w 'launch %{http_code}\n' ;;
+  # In YouTube, pause/play go through the Lounge API: the Play key pops YouTube's control bar up for seconds.
+  # After a Lounge resume the bar still lingers, so one Back ~1 s later hides it. Back is sent only right after a
+  # successful resume in YouTube — when no bar is showing, Back would leave the video.
+  pause) if [ "$(app_id)" = 837 ]; then [ "$(state)" = play ] && "$0" yt pause >/dev/null
+         else [ "$(state)" = play ] && curl -s -m 5 -X POST "$U/keypress/Play" -o /dev/null; fi; sleep 1; state ;;
+  play) if [ "$(app_id)" = 837 ]; then
+          [ "$(state)" = pause ] && "$0" yt play >/dev/null && sleep 1 && [ "$(app_id)" = 837 ] && curl -s -m 5 -X POST "$U/keypress/Back" -o /dev/null
+        else [ "$(state)" = pause ] && curl -s -m 5 -X POST "$U/keypress/Play" -o /dev/null; fi; sleep 1; state ;;
+  yt)
+    V="$DIR/venv"
+    [ -x "$V/bin/python" ] || { python3 -m venv "$V" && "$V/bin/pip" install -q pyytlounge; }
+    sid=$(curl -s -m 5 -H 'Origin: https://www.youtube.com' "$U/dial/YouTube" | grep -oE '<screenId>[^<]+' | cut -d'>' -f2)
+    # the lounge token is cached in $DIR/lounge_auth.json, so a screenId is only needed the first time
+    [ -n "$sid" ] || [ -f "$DIR/lounge_auth.json" ] || { echo "YouTube is not running on the TV (open it once: roku launch 837)" >&2; exit 1; }
+    shift; ROKU_REMOTE_CACHE="$DIR" exec "$V/bin/python" -I "$(dirname "$0")/yt_lounge.py" "${sid:--}" "$@" ;;
+  *) sed -n '2,13p' "$0" ;;
+esac

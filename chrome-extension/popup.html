@@ -1,0 +1,27 @@
+<!doctype html>
+<meta charset="utf-8">
+<link rel="stylesheet" href="popup.css">
+<div id="app">
+  <div id="setup" hidden>
+    <p id="setupMsg"></p>
+    <a href="#" id="toSettings"></a>
+  </div>
+  <div id="main" hidden>
+    <section class="card" id="video">
+      <img id="thumb" alt="">
+      <div class="meta"><div id="title"></div><div id="channel"></div></div>
+    </section>
+    <input id="link" hidden spellcheck="false">
+    <div class="actions">
+      <button id="now" class="primary"></button>
+      <div class="row"><button id="next"></button><button id="end"></button></div>
+    </div>
+    <div id="feedback"></div>
+    <h3 id="hNow"></h3>
+    <div id="tv" class="mini"></div>
+    <h3 id="hNext"></h3>
+    <div id="queue"></div>
+    <a href="#" id="settingsLink" class="foot"></a>
+  </div>
+</div>
+<script src="popup.js"></script>

@@ -1,0 +1,65 @@
+{
+  "name": {
+    "message": "TV Remote: send to TV"
+  },
+  "description": {
+    "message": "Right-click a YouTube video or link to queue it on your TV through the TV Remote Mac app."
+  },
+  "playNext": {
+    "message": "Play next on TV"
+  },
+  "addToQueue": {
+    "message": "Add to TV queue"
+  },
+  "playNow": {
+    "message": "Play on TV now"
+  },
+  "openVideo": {
+    "message": "Open a YouTube video, or paste a link"
+  },
+  "pasteLink": {
+    "message": "Paste a YouTube link"
+  },
+  "nowOnTV": {
+    "message": "On the TV"
+  },
+  "upNext": {
+    "message": "Up next"
+  },
+  "settings": {
+    "message": "Settings"
+  },
+  "notConnected": {
+    "message": "Not connected to TV Remote."
+  },
+  "notPaired": {
+    "message": "Paste the key from the TV Remote app first."
+  },
+  "openSettings": {
+    "message": "Open settings"
+  },
+  "queueEmpty": {
+    "message": "Queue is empty"
+  },
+  "sent": {
+    "message": "Sent ✓"
+  },
+  "failed": {
+    "message": "Didn't work"
+  },
+  "playNowShort": {
+    "message": "Play on TV now"
+  },
+  "playNextShort": {
+    "message": "Play next"
+  },
+  "addShort": {
+    "message": "Add to queue"
+  },
+  "nothing": {
+    "message": "Nothing playing in YouTube"
+  },
+  "reloadNeeded": {
+    "message": "A new version is ready: open chrome://extensions and press reload on TV Remote once."
+  }
+}

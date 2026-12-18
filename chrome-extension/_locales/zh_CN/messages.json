@@ -1,0 +1,65 @@
+{
+  "name": {
+    "message": "TV Remote：发到电视"
+  },
+  "description": {
+    "message": "右键 YouTube 视频或链接，通过 Mac 上的 TV Remote 加入电视的播放队列。"
+  },
+  "playNext": {
+    "message": "在电视上下一个播"
+  },
+  "addToQueue": {
+    "message": "加入电视队列"
+  },
+  "playNow": {
+    "message": "立刻在电视上播"
+  },
+  "openVideo": {
+    "message": "打开一个 YouTube 视频，或粘贴链接"
+  },
+  "pasteLink": {
+    "message": "粘贴 YouTube 链接"
+  },
+  "nowOnTV": {
+    "message": "电视上"
+  },
+  "upNext": {
+    "message": "接下来"
+  },
+  "settings": {
+    "message": "设置"
+  },
+  "notConnected": {
+    "message": "连不上 TV Remote（app 开着吗？）。"
+  },
+  "notPaired": {
+    "message": "先粘贴 TV Remote 里的密钥。"
+  },
+  "openSettings": {
+    "message": "去设置"
+  },
+  "queueEmpty": {
+    "message": "队列是空的"
+  },
+  "sent": {
+    "message": "已发送 ✓"
+  },
+  "failed": {
+    "message": "没成功"
+  },
+  "playNowShort": {
+    "message": "立刻在电视上播"
+  },
+  "playNextShort": {
+    "message": "下一个播"
+  },
+  "addShort": {
+    "message": "加入队列"
+  },
+  "nothing": {
+    "message": "YouTube 没在播"
+  },
+  "reloadNeeded": {
+    "message": "有新版本：请打开 chrome://extensions，在 TV Remote 上点一次刷新。"
+  }
+}

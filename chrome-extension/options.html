@@ -1,0 +1,16 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>TV Remote</title>
+<style>
+  body { font: 14px -apple-system, BlinkMacSystemFont, sans-serif; max-width: 520px; margin: 40px auto; padding: 0 16px; color: #1d1d1f; background: #fff; }
+  h1 { font-size: 20px; } p { color: #555; line-height: 1.5; }
+  input { width: 100%; box-sizing: border-box; font: 13px ui-monospace, monospace; padding: 10px 12px; border: 1px solid #ccc; border-radius: 10px; }
+  button { margin-top: 12px; font: 600 13px -apple-system, sans-serif; padding: 8px 16px; border: 0; border-radius: 999px; background: #0a84c6; color: #fff; cursor: pointer; }
+  #status { margin-left: 10px; }
+</style>
+<h1>TV Remote: send to TV</h1>
+<p>Paste the key from the Mac app: <b>TV Remote → Copy browser extension key</b> (复制浏览器扩展密钥). The app must be running; it listens only on this Mac (127.0.0.1).</p>
+<input id="token" placeholder="key" autocomplete="off" spellcheck="false">
+<button id="save">Save &amp; test</button><span id="status"></span>
+<p>Then right-click any YouTube video, link or page → <b>Play on TV now</b>, <b>Play next on TV</b> or <b>Add to TV queue</b>.</p>
+<script src="options.js"></script>
